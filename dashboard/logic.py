@@ -204,6 +204,8 @@ _llm_metrics_cache = {"data": None, "ts": 0.0}
 LLM_METRICS_TTL = 30  # seconds — file counts change slowly; don't re-glob per scrape
 _site_metrics_cache = {"data": None, "ts": 0.0}
 _program_metrics_cache = {"data": None, "ts": 0.0}
+_pipeline_run_cache = {"data": None, "ts": 0.0}
+_PIPELINE_RUN_TTL = 20  # seconds — /metrics is scraped every 15s; one query burst per 20s
 
 
 def _count_by_suffix(directory, suffix):
@@ -291,6 +293,146 @@ def site_period_stats():
     except Exception:  # noqa: BLE001
         out = {}
     _site_metrics_cache.update(data=out, ts=now)
+    return out
+
+
+def pipeline_run_stats():
+    """Per-run pipeline records from the pipeline_runs table (written by
+    scripts/record_run.py at the end of every 30-min run_pipeline.sh /
+    refresh_site.sh). Returns a dict of counts/timestamps for /metrics:
+    cumulative run counters, no_new_work, download results, last SRT /
+    last publish / last run timestamps, and SRT production by date
+    (Asia/Tehran) — the "5-10 SRT/day" target measured on production date.
+    Cached _PIPELINE_RUN_TTL; never raises (exporter must stay up)."""
+    now = time.time()
+    if _pipeline_run_cache["data"] is not None and now - _pipeline_run_cache["ts"] < _PIPELINE_RUN_TTL:
+        return _pipeline_run_cache["data"]
+    out = {}
+    try:
+        # NOTE: _disc_db() uses pymysql DictCursor — rows are dicts, index by name.
+        conn = _disc_db()
+        off = _tz_offset_str(TEHRAN)
+        with conn.cursor() as cur:
+            # Run counters only count kind='pipeline' rows (the 30-min
+            # scan+discover+download runs). kind='site' rows are summed
+            # separately below — that is where publishes + SRT files land.
+            cur.execute(
+                "SELECT status AS st, no_new_work AS nnw, COUNT(*) AS c, "
+                "COALESCE(SUM(new_sessions),0) AS ns, "
+                "COALESCE(SUM(download_success),0) AS dlo, "
+                "COALESCE(SUM(download_failure),0) AS dlf "
+                "FROM pipeline_runs WHERE kind='pipeline' "
+                "GROUP BY status, no_new_work"
+            )
+            rows = cur.fetchall()
+            out["runs_total"] = sum(int(r["c"]) for r in rows)
+            out["runs_ok"] = sum(int(r["c"]) for r in rows if r["st"] == "ok")
+            out["runs_failed"] = sum(int(r["c"]) for r in rows if r["st"] == "failed")
+            out["runs_no_new_work"] = sum(int(r["c"]) for r in rows if int(r["nnw"]) == 1)
+            out["new_sessions_total"] = sum(int(r["ns"]) for r in rows)
+            out["downloads_ok"] = sum(int(r["dlo"]) for r in rows)
+            out["downloads_fail"] = sum(int(r["dlf"]) for r in rows)
+            # kind='site' runs: cumulative published paths, and OK site runs
+            # that published zero new SRTs.
+            cur.execute(
+                "SELECT COUNT(*) AS c, "
+                "COALESCE(SUM(published_output_count),0) AS pub, "
+                "COALESCE(SUM(status='ok' AND new_srt_count=0),0) AS ok_no_srt "
+                "FROM pipeline_runs WHERE kind='site'"
+            )
+            r = cur.fetchone()
+            out["publishes_total"] = int(r["pub"]) if r and r["pub"] is not None else 0
+            out["runs_ok_no_srt"] = int(r["ok_no_srt"]) if r and r["ok_no_srt"] is not None else 0
+            # ONE authoritative "SRTs produced" definition, shared by the
+            # cumulative total AND every period stat (today / 7d / 14d):
+            # sessions that reached a subtitled state, counted once per
+            # session, dated by production time (updated_at, Asia/Tehran).
+            # This used to be SUM(new_srt_count) over kind='site' rows — the
+            # number of SRT *files committed per run*, a different thing that
+            # made the "total" (273) smaller than the 7-day sum.
+            cur.execute(
+                "SELECT COUNT(*) AS v FROM radio_program_sessions "
+                "WHERE is_subtitled=1 AND status='subtitled'"
+            )
+            r = cur.fetchone()
+            out["srt_produced_total"] = int(r["v"]) if r and r["v"] is not None else 0
+            cur.execute(
+                "SELECT UNIX_TIMESTAMP(MAX(started_at)) AS v "
+                "FROM pipeline_runs WHERE kind='pipeline'"
+            )
+            r = cur.fetchone()
+            out["last_pipeline_run_ts"] = int(r["v"]) if r and r["v"] else 0
+            cur.execute(
+                "SELECT UNIX_TIMESTAMP(MAX(updated_at)) AS v FROM radio_program_sessions "
+                "WHERE is_subtitled=1 AND status='subtitled'"
+            )
+            r = cur.fetchone()
+            out["last_srt_ts"] = int(r["v"]) if r and r["v"] else 0
+            cur.execute(
+                "SELECT UNIX_TIMESTAMP(MAX(started_at)) AS v, "
+                "MAX(published_output_count) AS n "
+                "FROM pipeline_runs WHERE kind='site' AND push_ok=1"
+            )
+            r = cur.fetchone()
+            out["last_publish_ts"] = int(r["v"]) if r and r["v"] else 0
+            out["last_publish_paths"] = int(r["n"]) if r and r["n"] else 0
+            cur.execute(
+                "SELECT COUNT(*) AS v FROM pipeline_runs "
+                "WHERE kind='pipeline' AND started_at >= NOW() - INTERVAL 24 HOUR"
+            )
+            r = cur.fetchone()
+            out["runs_last_24h"] = int(r["v"]) if r and r["v"] is not None else 0
+            # Trailing 14-day window (Tehran production date). The window MUST
+            # cover every day the period stats touch: today, yesterday, the
+            # 7-day sum and the 14-day zero-output count. Bug fix: this used
+            # to be INTERVAL 3 DAY while srt_last_7d summed 7 days of it, so
+            # the "7-day" stat was silently a 3-day stat.
+            cur.execute(
+                "SELECT DATE(CONVERT_TZ(updated_at, '+00:00', %s)) AS d, COUNT(*) AS c "
+                "FROM radio_program_sessions "
+                "WHERE is_subtitled=1 AND status='subtitled' "
+                "AND updated_at >= CONVERT_TZ(DATE_SUB(NOW(), INTERVAL 14 DAY), %s, '+00:00') "
+                "GROUP BY d ORDER BY d DESC",
+                (off, off),
+            )
+            by_day = {str(r["d"]): int(r["c"]) for r in cur.fetchall() if r["d"]}
+            out.update(_compute_srt_period_stats(by_day))
+            out["srt_by_day"] = by_day
+    except Exception:  # noqa: BLE001 — exporter must never die on a DB blip
+        out = {}
+    _pipeline_run_cache.update(data=out, ts=time.time())
+    return out
+
+
+def _compute_srt_period_stats(by_day, now_tz=None):
+    """Pure aggregation over a Tehran-date SRT map (the period stats for /metrics).
+
+    `by_day` maps 'YYYY-MM-DD' (Asia/Tehran *production* date) to the number
+    of sessions that became subtitled that day. Returns the windowed stats:
+    srt_today / srt_yesterday / srt_last_7d / srt_last_14d and the count of
+    COMPLETE Tehran days in the trailing 14-day window (today excluded — the
+    day is still running, so a zero so far is not a zero day) that produced no
+    SRT.
+
+    Kept pure (no DB, no clock unless `now_tz` is omitted) so the window
+    logic — and the old 3-day-window bug — are unit-testable with fixtures.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    if now_tz is None:
+        now_tz = datetime.now(timezone(timedelta(hours=3, minutes=30)))
+    today = now_tz.date() if isinstance(now_tz, datetime) else now_tz
+    out = {
+        "srt_today": by_day.get(str(today), 0),
+        "srt_yesterday": by_day.get(str(today - timedelta(days=1)), 0),
+        "srt_last_7d": sum(by_day.get(str(today - timedelta(days=i)), 0) for i in range(7)),
+        "srt_last_14d": sum(by_day.get(str(today - timedelta(days=i)), 0) for i in range(14)),
+    }
+    zero = 0
+    for i in range(1, 14):
+        if str(today - timedelta(days=i)) not in by_day:
+            zero += 1
+    out["srt_zero_output_days_14d"] = zero
     return out
 
 
@@ -2033,6 +2175,624 @@ def disc_active_programs():
         r["total"] = int(r.get("total") or 0)
         r["seeded"] = bool(r.get("seeded"))
     return {"ok": True, "programs": rows}
+
+
+# -- B2: per-program management list (stable id + real counts, Tehran) -------
+
+def _b2_row_get(d, key):
+    if isinstance(d, dict):
+        return d.get(key)
+    return getattr(d, key, None)
+
+
+def _b2_parse_start(start, default=None):
+    """TIME value ('HH:MM:SS' / 'HH:MM' / datetime.time) -> 'HH:MM', or
+    `default` when missing/unparseable/out-of-range (like _hhmm_to_min)."""
+    if start is None:
+        return default
+    if hasattr(start, "hour"):
+        return "%02d:%02d" % (start.hour, start.minute)
+    parts = str(start).strip().split(":")
+    if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+        h, mi = int(parts[0]), int(parts[1])
+        if 0 <= h <= 23 and 0 <= mi <= 59:
+            return "%02d:%02d" % (h, mi)
+    return default
+
+
+def _b2_minutes(t):
+    """TIME ('HH:MM[:SS]' or datetime.time) -> minutes since midnight, or None."""
+    if t is None:
+        return None
+    if hasattr(t, "hour"):
+        return int(t.hour) * 60 + int(t.minute)
+    parts = str(t).strip().split(":")
+    try:
+        if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
+            return None
+        return int(parts[0]) * 60 + int(parts[1])
+    except ValueError:
+        return None
+
+
+def _b2_extract_m_from_url(url):
+    """Stable site program id `m` from a radio_programs url
+    (...&ch=14&m=044002 or ...&m=00044002); None if absent."""
+    m = re.search(r"[&?]m=(\d+)", url or "")
+    return m.group(1) if m else None
+
+
+def _b2_broadcast_days(dates, start):
+    """From REAL session rows inside the observation window:
+      days       -> sorted Tehran weekdays (ISO 1=Mon..7=Sun) on which the
+                    program actually broadcast (a row that day = a broadcast);
+      time_match -> rows whose Tehran start time is within 15 minutes of the
+                    program's declared `start` (0 when `start` is unknown).
+    Empty window -> {'days': [], 'time_match': 0} — nothing is invented."""
+    days = set()
+    matches = 0
+    declared = _b2_minutes(start)
+    for d in dates:
+        dw = _b2_row_get(d, "day_of_week")
+        if dw:
+            days.add(int(dw))
+        tmin = _b2_row_get(d, "time_min")
+        if declared is not None and tmin is not None and abs(tmin - declared) <= 15:
+            matches += 1
+    return {"days": sorted(days), "time_match": matches}
+
+
+def _b2_schedule_status(dates, start):
+    """stable / irregular / no_declared_start / no_data — how far the REAL
+    broadcast times deviate from the declared schedule (input to C3)."""
+    if not dates:
+        return "no_data"
+    declared = _b2_minutes(start)
+    if declared is None:
+        return "no_declared_start"
+    matches = sum(1 for d in dates
+                  if _b2_row_get(d, "time_min") is not None
+                  and abs(int(_b2_row_get(d, "time_min")) - declared) <= 15)
+    return "stable" if matches == len(dates) else "irregular"
+
+
+def disc_program_management_list():
+    """B2 — the per-program management list. One row per activated program
+    (radio_programs is_legacy=0) with: stable site id `m`, declared schedule
+    (start / duration), and REAL counts — broadcasts and subtitles over the
+    last 7/30 days, broadcast weekdays, schedule stability, queues and
+    failures. All windows are Asia/Tehran (DB stores UTC); an empty window
+    yields 0/None — never an invented number. Read-only: never inserts."""
+    conn = _disc_db()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT p.id, p.name, p.radio, p.radio_id, p.url, "
+                "  p.start, p.`time` AS duration, p.time_description, "
+                "  p.description, p.crop_enabled, p.crop_offset, "
+                "  COALESCE(ps.start_mode,'new_only') AS start_mode, "
+                "  ps.start_date, ps.seeded, ps.last_discovery_at, ps.discovery_note, "
+                "  COUNT(s.id) AS total, "
+                "  SUM(s.status='pending_download') AS q_dl, "
+                "  SUM(s.status='pending_transcribe') AS q_tr, "
+                "  SUM(s.is_subtitled=1) AS subtitled, "
+                "  SUM(s.status IN ('failed','failed_permanent')) AS failed, "
+                "  MAX(s.updated_at) AS last_updated, "
+                "  SUM(s.created_at >= NOW() - INTERVAL 7 DAY) AS broadcast_7d, "
+                "  SUM(s.created_at >= NOW() - INTERVAL 30 DAY) AS broadcast_30d, "
+                "  SUM(s.is_subtitled=1 AND s.updated_at >= NOW() - INTERVAL 7 DAY) "
+                "   AS subtitled_7d, "
+                "  SUM(s.is_subtitled=1 AND s.updated_at >= NOW() - INTERVAL 30 DAY) "
+                "   AS subtitled_30d "
+                "FROM radio_programs p "
+                "LEFT JOIN program_settings ps ON ps.program_id=p.id "
+                "LEFT JOIN radio_program_sessions s ON s.program_id=p.id "
+                "WHERE p.is_legacy=0 GROUP BY p.id ORDER BY p.name")
+            rows = cur.fetchall()
+            pids = [int(r["id"]) for r in rows]
+            dates_by_pid = {pid: [] for pid in pids}
+            if pids:
+                U = _tzcol("s.created_at")
+                ph = ",".join(["%s"] * len(pids))
+                cur.execute(
+                    "SELECT s.program_id, "
+                    "DATE(%s) AS day, "
+                    "TIME_TO_SEC(TIME(%s)) DIV 60 AS time_min, "
+                    "MOD(DAYOFWEEK(%s) + 5, 7) + 1 AS day_of_week "
+                    "FROM radio_program_sessions s "
+                    "WHERE s.program_id IN (%s) "
+                    "AND %s >= CONVERT_TZ(NOW(), '+00:00', '%s') - INTERVAL 30 DAY"
+                    % (U, U, U, ph, U, _TZ_OFF), pids)
+                for d in cur.fetchall():
+                    dates_by_pid.setdefault(int(d["program_id"]), []).append(d)
+    finally:
+        conn.close()
+
+    programs = []
+    for r in rows:
+        for k in ("q_dl", "q_tr", "subtitled", "failed",
+                  "broadcast_7d", "broadcast_30d", "subtitled_7d", "subtitled_30d"):
+            r[k] = int(r.get(k) or 0)
+        r["total"] = int(r.get("total") or 0)
+        r["seeded"] = bool(r.get("seeded"))
+        pid = int(r["id"])
+        dates = dates_by_pid.get(pid, [])
+        r["m"] = _b2_extract_m_from_url(r.get("url"))
+        r["start_display"] = _b2_parse_start(r.get("start"))
+        r["duration_minutes"] = _b2_minutes(r.get("duration"))
+        bd = _b2_broadcast_days(dates, r.get("start"))
+        r["broadcast_days"] = bd["days"]
+        r["schedule_matches"] = bd["time_match"]
+        r["schedule_status"] = _b2_schedule_status(dates, r.get("start"))
+        r["window_broadcast_days"] = len(dates)
+        programs.append(r)
+    return {"ok": True, "tz": "Asia/Tehran", "window_days": 30,
+            "count": len(programs), "programs": programs}
+
+
+# -- B3: LLM content scoring for candidate programs ---------------------------
+#
+# A candidate program is identified by its STABLE site identity (ch, m) —
+# not by a radio_programs row, because candidates predate activation.
+# Scoring is two phases:
+#   1. collect  — LLM-independent REAL site facts (declared schedule, newest
+#      archive episode cards with Jalali->Gregorian dates, 7d/30d broadcast
+#      counts, verified audio download links). Works even with LLM down.
+#   2. score    — the LLM returns a strict-JSON 6-dimension assessment of
+#      those facts only. The TOTAL is always computed server-side from
+#      clamped dimensions (the LLM's own total is never trusted). When the
+#      LLM is unreachable the row is stored with status='pending' + the
+#      error — never an invented score. Scoring NEVER activates a program.
+
+_B3_JALALI_BREAKS = (1, 5, 9, 13, 17, 22, 26, 30)  # jy % 33 in breaks -> leap
+_B3_JALALI_MONTHS = {
+    "فروردین": 1, "اردیبهشت": 2, "خرداد": 3, "تیر": 4, "مرداد": 5,
+    "شهریور": 6, "مهر": 7, "آبان": 8, "آذر": 9, "دی": 10,
+    "بهمن": 11, "اسفند": 12,
+}
+_B3_JALALI_MONTH_LEN = (31, 31, 31, 31, 31, 31, 30, 30, 30, 30, 30)
+# Anchor: 1 Farvardin 1403 == 2024-03-20 (verified against the site's own
+# weekday labels: 'چهارشنبه 29 مهر 1405' == Wednesday 2026-10-21, which
+# forces 1 Farvardin 1405 == 2026-03-21, and 1403 is a 366-day year).
+_B3_ANCHOR_JY = 1403
+_B3_ANCHOR_DATE = (2024, 3, 20)
+_B3_DIGITS = str.maketrans(
+    "۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+_B3_DIMS = (
+    ("continuity", 25),      # regular recent broadcasts (30d, stable weekdays)
+    ("audio_quality", 20),   # real, verified downloadable audio
+    ("content_value", 20),   # value of the program's topic/content
+    ("weekly_count", 15),    # broadcasts per week
+    ("asr_duration", 10),    # duration suitable for speech ASR
+    ("not_repeat", 10),      # distinct ongoing program, not a re-broadcast
+)
+
+
+def _b3_is_leap(jy):
+    """Jalali leap year (the civil 33-year cycle)."""
+    return int(jy) % 33 in _B3_JALALI_BREAKS
+
+
+def _b3_jalali_to_date(jy, jm, jd):
+    """(Jalali year, month 1-12, day) -> Gregorian datetime.date, or None
+    when the date is out of range. Exact within the 33-year astronomical
+    cycle; anchored at 1 Farvardin 1403 = 2024-03-20."""
+    from datetime import date, timedelta
+    try:
+        jy, jm, jd = int(jy), int(jm), int(jd)
+    except (TypeError, ValueError):
+        return None
+    if not (1 <= jm <= 12 and 1 <= jd <= 31):
+        return None
+    lengths = list(_B3_JALALI_MONTH_LEN)
+    lengths.append(30 if _b3_is_leap(jy) else 29)
+    if jd > lengths[jm - 1]:
+        return None
+    doy = jd + sum(lengths[:jm - 1])
+    d = date(*_B3_ANCHOR_DATE)
+    if jy >= _B3_ANCHOR_JY:
+        for y in range(_B3_ANCHOR_JY, jy):
+            d += timedelta(days=366 if _b3_is_leap(y) else 365)
+    else:
+        for y in range(jy, _B3_ANCHOR_JY):
+            d -= timedelta(days=366 if _b3_is_leap(y) else 365)
+    return d + timedelta(days=doy - 1)
+
+
+def _b3_parse_card_date(date_jalali):
+    """A site card label like '29 مهر 1405' (Arabic-Indic digits allowed)
+    -> Gregorian datetime.date, or None when unparseable."""
+    if not date_jalali:
+        return None
+    s = str(date_jalali).translate(_B3_DIGITS)
+    parts = s.split()
+    if len(parts) < 2:
+        return None
+    day, month = parts[0], parts[1]
+    year = parts[2] if len(parts) > 2 and parts[2].isdigit() else None
+    mi = _B3_JALALI_MONTHS.get(month)
+    if not day.isdigit() or mi is None or year is None:
+        return None
+    return _b3_jalali_to_date(year, mi, day)
+
+
+def _b3_extract_json(text):
+    """First balanced top-level JSON object in an LLM reply (may be wrapped
+    in markdown fences or labels). Returns (dict, None) on success or
+    (None, reason) on failure."""
+    if not text:
+        return None, "empty response"
+    t = str(text).strip()
+    t = re.sub(r"^```(?:json)?\s*", "", t)
+    t = re.sub(r"\s*```$", "", t)
+    start = t.find("{")
+    if start < 0:
+        return None, "no JSON object found"
+    depth = 0
+    in_str = False
+    esc = False
+    for i in range(start, len(t)):
+        c = t[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+            continue
+        if c == '"':
+            in_str = True
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                try:
+                    data = json.loads(t[start:i + 1])
+                except ValueError as e:
+                    return None, "invalid JSON: %s" % str(e)[:120]
+                if not isinstance(data, dict):
+                    return None, "top-level JSON is not an object"
+                return data, None
+    return None, "unbalanced JSON"
+
+
+def _b3_clamp_dims(dims):
+    """Clamp each dimension value to [0, max]; missing/non-numeric -> 0.0.
+    Returns a dict with exactly the known dimension keys (floats)."""
+    out = {}
+    for key, mx in _B3_DIMS:
+        v = (dims or {}).get(key, 0)
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            v = 0.0
+        out[key] = max(0.0, min(float(mx), round(v, 1)))
+    return out
+
+
+def _b3_total(dims):
+    """Server-side total of the clamped dimensions (0..100, 1 decimal).
+    The LLM's own total is never used."""
+    return max(0.0, min(100.0, round(sum(dims.values()), 1)))
+
+
+def _b3_confidence(score):
+    """Deterministic confidence band from the server-computed total."""
+    if score is None:
+        return None
+    if score >= 80:
+        return "high"
+    if score >= 60:
+        return "medium"
+    return "low"
+
+
+def _b3_audio_check(s, e, ch):
+    """Verify ONE episode's real audio: DLFile links present + a HEAD probe
+    on the mp3 (or mp4). Never raises; a dead link is reported, not hidden."""
+    out = {"e": int(e), "mp3": None, "mp4": None,
+           "verified": False, "content_length": None}
+    try:
+        dl = s.episode_download_link(int(e), ch)
+    except Exception as e2:  # noqa: BLE001
+        out["error"] = str(e2)[:200]
+        return out
+    out["mp3"], out["mp4"] = dl["mp3"], dl["mp4"]
+    url = dl["mp3"] or dl["mp4"]
+    if not url:
+        return out
+    try:
+        import urllib.request
+        req = urllib.request.Request(
+            url, method="HEAD", headers={"User-Agent": "iranseda-dashboard"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            out["verified"] = 200 <= r.status < 400
+            cl = r.headers.get("Content-Length")
+            out["content_length"] = int(cl) if cl and cl.isdigit() else None
+    except Exception:  # noqa: BLE001  (HEAD refused / dead link)
+        out["verified"] = False
+    return out
+
+
+def _ensure_score_schema(conn):
+    with conn.cursor() as cur:
+        cur.execute(
+            """CREATE TABLE IF NOT EXISTS program_score (
+               id INT NOT NULL AUTO_INCREMENT,
+               ch INT NOT NULL,
+               m VARCHAR(8) NOT NULL,
+               name VARCHAR(255) NOT NULL,
+               channel_name VARCHAR(120) DEFAULT NULL,
+               score DECIMAL(5,1) DEFAULT NULL,
+               confidence VARCHAR(10) DEFAULT NULL,
+               model VARCHAR(120) DEFAULT NULL,
+               reasons JSON,
+               inputs JSON,
+               status VARCHAR(16) NOT NULL DEFAULT 'pending',
+               error VARCHAR(500) DEFAULT NULL,
+               created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+               scored_at DATETIME DEFAULT NULL,
+               PRIMARY KEY (id), UNIQUE KEY uq_ch_m (ch, m),
+               KEY k_ch (ch), KEY k_score (score))""")
+    conn.commit()
+
+
+def _b3_store(ch, m, name, channel_name, score, confidence, model,
+              reasons, inputs, status, error=None):
+    conn = _disc_db()
+    try:
+        _ensure_score_schema(conn)
+        from datetime import datetime, timezone
+        scored_at = (datetime.now(timezone.utc).replace(tzinfo=None)
+                     if status == "scored" else None)
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO program_score "
+                "(ch, m, name, channel_name, score, confidence, model, "
+                " reasons, inputs, status, error, scored_at) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                "ON DUPLICATE KEY UPDATE "
+                "name=VALUES(name), channel_name=VALUES(channel_name), "
+                "score=VALUES(score), confidence=VALUES(confidence), "
+                "model=VALUES(model), reasons=VALUES(reasons), "
+                "inputs=VALUES(inputs), status=VALUES(status), "
+                "error=VALUES(error), scored_at=VALUES(scored_at)",
+                (int(ch), str(m).zfill(8), (name or "")[:255] or ("ch%s/m%s" % (ch, m)),
+                 channel_name, score, confidence, model,
+                 json.dumps(reasons, ensure_ascii=False) if reasons is not None else None,
+                 json.dumps(inputs, ensure_ascii=False) if inputs is not None else None,
+                 status, error, scored_at))
+            conn.commit()
+    finally:
+        conn.close()
+
+
+def disc_score_collect(ch, m):
+    """B3 phase 1 — LLM-independent collection of REAL site facts for one
+    candidate program (ch, m). No score is produced here; this works even
+    when the LLM server is down. Dates on the site are Jalali; they are
+    converted to Gregorian here so 7d/30d windows are real, not inferred."""
+    from datetime import datetime, timezone
+    s = _site()
+    ch, m = int(ch), str(m).zfill(8)
+    now = datetime.now(timezone.utc)
+    inputs = {"ch": ch, "m": m,
+              "collected_at_utc": now.isoformat(timespec="seconds"),
+              "episodes_sample": [], "errors": []}
+    try:
+        eps = s.list_episodes(int(m), ch, 1) or []
+    except Exception as e:  # noqa: BLE001
+        eps = []
+        inputs["errors"].append("episodes: %s" % str(e)[:200])
+    inputs["episodes_sample"] = [
+        {"e": it["e"], "title": it["title"],
+         "date_jalali": it["date_jalali"], "year": it["year"], "time": it["time"]}
+        for it in eps[:20]]
+    dates = []
+    for it in eps[:20]:
+        d = _b3_parse_card_date(it["date_jalali"])
+        if d:
+            dates.append(d)
+    in7 = [d for d in dates if (now.date() - d).days <= 7]
+    in30 = [d for d in dates if (now.date() - d).days <= 30]
+    inputs["broadcast_days_7d"] = len(in7)
+    inputs["broadcast_days_30d"] = len(in30)
+    inputs["broadcast_weekdays_30d"] = sorted({d.isoweekday() for d in in30})
+    inputs["newest_broadcast"] = max(dates).isoformat() if dates else None
+    inputs["archive_card_count"] = len(eps)
+    if eps:
+        try:
+            inputs["meta"] = s.episode_meta(eps[0]["e"], ch)
+        except Exception as e:  # noqa: BLE001
+            inputs["errors"].append("meta: %s" % str(e)[:200])
+        audio = [_b3_audio_check(s, it["e"], ch) for it in eps[:3]]
+        inputs["audio"] = audio
+        inputs["audio_verified"] = sum(1 for a in audio if a["verified"])
+    return {"ok": True, "inputs": inputs}
+
+
+_B3_SYSTEM_PROMPT = (
+    "You are a technical evaluator for IRANSEDA radio program discovery. "
+    "You will receive REAL collected facts about one candidate radio program "
+    "(declared schedule, its newest real archive episodes with dates and "
+    "titles, verified audio download links). Score it for activation into "
+    "the ASR/subtitle pipeline. Respond with ONLY one JSON object, no prose, "
+    "with exactly this shape: "
+    '{"continuity": <0-25>, "audio_quality": <0-20>, "content_value": <0-20>, '
+    '"weekly_count": <0-15>, "asr_duration": <0-10>, "not_repeat": <0-10>, '
+    '"reasons": {"continuity": "<= 20 words, Persian>", "audio_quality": "...", '
+    '"content_value": "...", "weekly_count": "...", "asr_duration": "...", '
+    '"not_repeat": "..."}}. '
+    "Rules: score ONLY from the provided facts — never invent facts. Missing "
+    "or unverified data for a dimension => a low score for that dimension. "
+    "Dimensions: continuity = regular recent broadcasts in the 30d window on "
+    "stable weekdays; audio_quality = real verified downloadable mp3/mp4 "
+    "(a link that failed verification scores low); content_value = the "
+    "program's topic/name/description value for a Persian radio archive; "
+    "weekly_count = broadcasts per week (3-5 per week is ideal); "
+    "asr_duration = duration in a good range for speech ASR (~30 min to 2h; "
+    "very short or very long scores lower); not_repeat = a distinct ongoing "
+    "program, not a repeat or clone of an older one. Do not output a total; "
+    "the server computes it.")
+
+
+def _b3_llm_user_message(inputs, channel_name):
+    meta = inputs.get("meta") or {}
+    facts = {
+        "channel": channel_name,
+        "ch": inputs["ch"], "m": inputs["m"],
+        "declared_schedule": {
+            "name": meta.get("name"), "start": meta.get("start"),
+            "duration": meta.get("duration"),
+            "time_description": meta.get("time_description")},
+        "broadcast_days_7d": inputs.get("broadcast_days_7d"),
+        "broadcast_days_30d": inputs.get("broadcast_days_30d"),
+        "broadcast_weekdays_30d": inputs.get("broadcast_weekdays_30d"),
+        "newest_broadcast": inputs.get("newest_broadcast"),
+        "episodes_newest_first": [
+            {"title": it["title"], "date_jalali": it["date_jalali"],
+             "time": it["time"]}
+            for it in (inputs.get("episodes_sample") or [])[:12]],
+        "audio": inputs.get("audio"),
+        "collect_errors": inputs.get("errors"),
+    }
+    return ("REAL collected facts (JSON) for the candidate program:\n" +
+            json.dumps(facts, ensure_ascii=False, indent=1))
+
+
+_B3_MODEL_CACHE = {"ts": 0.0, "model": None}
+
+
+def _b3_pick_model():
+    """First available chat model from the LiteLLM proxy (cached 1h); falls
+    back to dashboard.env LITELLM_MODEL, else 'gpt-4o-mini'."""
+    if _B3_MODEL_CACHE["model"] and time.time() - _B3_MODEL_CACHE["ts"] < 3600:
+        return _B3_MODEL_CACHE["model"]
+    env = {}
+    try:
+        env = _llm()._dashboard_env()
+    except Exception:  # noqa: BLE001
+        pass
+    model = env.get("LITELLM_MODEL")
+    try:
+        res = _llm().discover_models()
+        if res.get("ok") and res.get("chat"):
+            model = res["chat"][0]
+    except Exception:  # noqa: BLE001
+        pass
+    _B3_MODEL_CACHE["ts"] = time.time()
+    _B3_MODEL_CACHE["model"] = model or "gpt-4o-mini"
+    return _B3_MODEL_CACHE["model"]
+
+
+def disc_score_run(ch, m, model=None, collect=None):
+    """B3 — score one candidate program (ch, m). Returns a run handle; the
+    result lands in program_score (status 'scored', or 'pending' with the
+    error when the LLM is unavailable — never an invented score). This
+    endpoint NEVER activates a program."""
+    ch, m = int(ch), str(m).zfill(8)
+    handle = "score-%s-%s-%d" % (ch, m, int(time.time()))
+
+    def _work():
+        with _llm_run_lock:
+            _llm_run_state[handle] = {
+                "job_type": "program_score",
+                "label": "امتیازدهی %s/%s" % (ch, m),
+                "model": "—", "status": "running",
+                "started_at": _now_iso(),
+                "detail": "دریافت واقعی اطلاعات از سایت", "result": None}
+        try:
+            inputs = (collect or disc_score_collect(ch, m))["inputs"]
+            meta = inputs.get("meta") or {}
+            name = (meta.get("name") or "").strip()
+            channel_name = None
+            try:
+                for c in _cache_get("channels", lambda: _site().list_channels()):
+                    if c["ch"] == ch:
+                        channel_name = c["name"]
+                        break
+            except Exception:  # noqa: BLE001
+                pass
+            if not name:
+                name = "ch%s/m%s" % (ch, m)  # honest fallback, never invented
+            model_used = model or _b3_pick_model()
+            with _llm_run_lock:
+                _llm_run_state[handle]["model"] = model_used
+            content, _pt, _ct = _llm().call_llm(
+                model_used, _B3_SYSTEM_PROMPT,
+                _b3_llm_user_message(inputs, channel_name),
+                max_tokens=1500, temperature=0.1)
+            data, err = _b3_extract_json(content)
+            if err:
+                raise ValueError("LLM response not usable JSON: %s" % err)
+            dims = _b3_clamp_dims(data)
+            total = _b3_total(dims)
+            conf = _b3_confidence(total)
+            reasons_raw = data.get("reasons") or {}
+            reasons = {}
+            for k, _mx in _B3_DIMS:
+                v = reasons_raw.get(k)
+                reasons[k] = str(v)[:300] if v is not None else None
+            _b3_store(ch, m, name, channel_name, total, conf, model_used,
+                      reasons, inputs, "scored")
+            with _llm_run_lock:
+                _llm_run_state[handle].update(
+                    {"status": "done", "finished_at": _now_iso(),
+                     "detail": "امتیاز %s" % total,
+                     "result": {"score": total, "confidence": conf}})
+        except Exception as e:  # noqa: BLE001
+            # Honest degradation: store the row as 'pending' with the real
+            # collected inputs (when available) — no invented score.
+            try:
+                inputs = (collect or disc_score_collect(ch, m))["inputs"]
+                meta = inputs.get("meta") or {}
+                name = (meta.get("name") or "").strip() or ("ch%s/m%s" % (ch, m))
+            except Exception:  # noqa: BLE001
+                inputs, name = None, ("ch%s/m%s" % (ch, m))
+            try:
+                _b3_store(ch, m, name, None, None, None, model or "",
+                          None, inputs, "pending", str(e)[:500])
+            except Exception:  # noqa: BLE001
+                pass
+            with _llm_run_lock:
+                _llm_run_state[handle].update(
+                    {"status": "error", "finished_at": _now_iso(),
+                     "detail": str(e)[:300]})
+
+    run_in_thread(_work)
+    return {"ok": True, "handle": handle}
+
+
+def disc_score_list(ch=None):
+    """All stored candidate scores (scored first, then pending), highest
+    score first. Optionally filter by channel."""
+    conn = _disc_db()
+    try:
+        _ensure_score_schema(conn)
+        with conn.cursor() as cur:
+            sql = ("SELECT ch, m, name, channel_name, score, confidence, model, "
+                   "reasons, inputs, status, error, created_at, scored_at "
+                   "FROM program_score ")
+            if ch is None:
+                cur.execute(sql + "ORDER BY score IS NULL, score DESC, ch, m")
+            else:
+                cur.execute(
+                    sql + "WHERE ch=%s ORDER BY score IS NULL, score DESC, m",
+                    (int(ch),))
+            rows = cur.fetchall()
+    finally:
+        conn.close()
+    for r in rows:
+        for key in ("reasons", "inputs"):
+            if isinstance(r.get(key), str):
+                try:
+                    r[key] = json.loads(r[key])
+                except ValueError:
+                    pass
+        r["score"] = float(r["score"]) if r.get("score") is not None else None
+    return {"ok": True, "count": len(rows), "scores": rows}
 
 
 def disc_set_start_point(program_id, start_mode, start_date=None):
