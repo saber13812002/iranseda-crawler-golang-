@@ -29,6 +29,9 @@ services:
       IDLE_SLEEP: "20"
       DELAY_BETWEEN: "2"
       SSH_TARGET: ""
+      ASR_PROXY_URL: "http://172.30.0.133:8050/v1/audio/transcriptions"
+      ASR_PROXY_MODEL: "asr-ismc-fa"
+      ASR_TIMEOUT: "300"
       REMOTE_DOWNLOADS: "/home/saber/saberprojects/iranseda-crawler-golang-/downloads"
       LOCAL_DOWNLOADS_DIR: "/home/saber/saberprojects/iranseda-crawler-golang-/downloads"
     volumes:

@@ -37,6 +37,7 @@ import sys
 import time
 
 import common
+import asr_fallback
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("worker")
@@ -179,12 +180,22 @@ def process_session(session: dict):
     media_name = os.path.basename(media_path)
     srt_path = None
     try:
-        srt_text = common.transcribe_to_srt(media_path)
+        try:
+            srt_text = common.transcribe_to_srt(media_path)
+            log.info("session %s: transcribed via local whisper (%d bytes srt)",
+                     sid, len(srt_text))
+        except Exception as whisper_exc:
+            if asr_fallback.is_cuda_error(whisper_exc):
+                log.warning("session %s: GPU error (%s), falling back to ASR proxy",
+                             sid, whisper_exc)
+                srt_text = asr_fallback.transcribe_via_proxy(media_path)
+            else:
+                raise
         srt_name = os.path.splitext(media_name)[0] + ".srt"
         srt_path = os.path.join(WORK_DIR, srt_name)
         with open(srt_path, "w", encoding="utf-8") as f:
             f.write(srt_text)
-        log.info("session %s: transcribed (%d bytes srt)", sid, os.path.getsize(srt_path))
+        log.info("session %s: SRT saved (%d bytes)", sid, os.path.getsize(srt_path))
 
         _copy_to_52([srt_path] + ([media_path] if KEEP_MP4 else []))
         _finish(sid, True, srt_name, media_name)
