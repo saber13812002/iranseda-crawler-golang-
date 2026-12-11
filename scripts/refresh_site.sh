@@ -15,7 +15,7 @@ LOG="$LOG_DIR/refresh_site.log"
 GEN_OUT="$LOG_DIR/generate_last.out"
 LOCK="$R/.refresh_site.lock"
 BRANCH=$(git -C "$R" rev-parse --abbrev-ref HEAD)
-REC_PY="$R/dashboard/venv/bin/python3"
+REC_PY="$R/crawler/venv/bin/python3"
 mkdir -p "$LOG_DIR"
 
 # Verify the live GitHub Pages site is serving what we just pushed.
