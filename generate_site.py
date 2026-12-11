@@ -268,7 +268,7 @@ def get_time_based_stats():
             with conn.cursor() as cur:
                 cur.execute(
                     "SELECT COUNT(*) AS c FROM radio_program_sessions "
-                    "WHERE is_subtitled=1 AND created_at >= %s AND created_at <= %s",
+                    "WHERE is_subtitled=1 AND updated_at >= %s AND updated_at <= %s",
                     (datetime.combine(start_date, datetime.min.time()),
                      datetime.combine(end_date, _time(23, 59, 59))),
                 )
