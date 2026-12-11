@@ -31,10 +31,10 @@ func initClients() {
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		}
 		pageClient = &http.Client{Timeout: 60 * time.Second, Transport: tr}
-		fileClient = &http.Client{Timeout: 10 * time.Minute, Transport: tr}
+		fileClient = &http.Client{Timeout: 60 * time.Second, Transport: tr}
 	} else {
 		pageClient = &http.Client{Timeout: 60 * time.Second}
-		fileClient = &http.Client{Timeout: 10 * time.Minute}
+		fileClient = &http.Client{Timeout: 60 * time.Second}
 	}
 }
 
@@ -88,6 +88,10 @@ func main() {
 	defer rows.Close()
 
 	downloadedThisRun := 0
+	// consecutive download failures: stop early when the upstream CDN is down
+	// (previously a downed headend made one run hang for hours)
+	failStreak := 0
+	const maxFailStreak = 5
 	// خواندن لینک‌ها و دانلود فایل‌های جدید
 	for rows.Next() {
 		var id int
@@ -120,8 +124,14 @@ func main() {
 			filename := downloadFile(downloadURL)
 			if filename == "" {
 				fmt.Println("Download failed, skipping DB update for this session.")
+				failStreak++
+				if failStreak >= maxFailStreak {
+					fmt.Printf("Aborting download phase: %d consecutive failures (upstream likely down); resuming next run.\n", failStreak)
+					return
+				}
 				continue
 			}
+			failStreak = 0
 
 			// ذخیره نام فایل در بانک اطلاعاتی
 			saveDownloadedFile(db, id, filename)
